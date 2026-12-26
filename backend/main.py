@@ -1,13 +1,15 @@
+
 from pathlib import Path
 from typing import Literal
 import math
 import joblib
 import pandas as pd
 
-from fastapi import FastAPI
+from backend.database import get_connection
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-
+# http://127.0.0.1:8000/docs
 # 1. Eğitilmiş modeli yükle
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -19,13 +21,14 @@ model = model_paketi["model"]
 THRESHOLD = model_paketi["threshold"]
 FEATURE_COLUMNS = model_paketi["feature_columns"]
 
+
 app = FastAPI(
     title="Industrial AI - Predictive Maintenance API",
     description="Makine arıza tahmin servisi",
     version="1.0.0"
 )
 
-# Ana sayfa
+# 2. Ana sayfa
 @app.get("/")
 def home():
     return {
@@ -36,8 +39,9 @@ def home():
     }
 
 
+# 3. API giriş modeli
 class MachineInput(BaseModel):
-    machine_type: Literal["L", "M", "H"]
+    product_type: Literal["L", "M", "H"]
 
     air_temperature: float = Field(gt=0)
     process_temperature: float = Field(gt=0)
@@ -47,7 +51,7 @@ class MachineInput(BaseModel):
     tool_wear: float = Field(ge=0)
 
 
-# 4. API kontrol endpoint'i
+# 4. Sağlık kontrol endpoint'i
 @app.get("/health")
 def health_check():
     return {
@@ -83,9 +87,9 @@ def predict_failure(data: MachineInput):
         "temp_diff": temp_diff,
         "power_W": power_W,
         "strain": strain,
-        "Type_H": int(data.machine_type == "H"),
-        "Type_L": int(data.machine_type == "L"),
-        "Type_M": int(data.machine_type == "M")
+        "Type_H": int(data.product_type == "H"),
+        "Type_L": int(data.product_type == "L"),
+        "Type_M": int(data.product_type == "M")
     }
 
     # Özellikleri modelin beklediği sıraya getir
@@ -94,15 +98,78 @@ def predict_failure(data: MachineInput):
         fill_value=0
     )
 
-    # Arıza skorunu hesapla
+    # Model tahmini
     failure_score = float(model.predict_proba(X)[0, 1])
 
-    # 0.3 eşiğine göre karar ver
-    prediction = int(failure_score >= THRESHOLD)
+    prediction = failure_score >= THRESHOLD
 
+    # 6. Sensör verisini ve tahmini veritabanına kaydet
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+
+                # Sensör verisini kaydet
+                cur.execute(
+                    """
+                    INSERT INTO live_sensor_data (
+                        product_type,
+                        air_temperature,
+                        process_temperature,
+                        rotational_speed,
+                        torque,
+                        tool_wear
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    RETURNING id;
+                    """,
+                    (
+                        data.product_type,
+                        data.air_temperature,
+                        data.process_temperature,
+                        data.rotational_speed,
+                        data.torque,
+                        data.tool_wear
+                    )
+                )
+
+                sensor_data_id = cur.fetchone()[0]
+
+                # Tahmin sonucunu kaydet
+                cur.execute(
+                    """
+                    INSERT INTO live_predictions (
+                        sensor_data_id,
+                        failure_probability,
+                        predicted_failure,
+                        model_name,
+                        threshold
+                    )
+                    VALUES (%s, %s, %s, %s, %s)
+                    RETURNING id;
+                    """,
+                    (
+                        sensor_data_id,
+                        failure_score,
+                        prediction,
+                        model_paketi["model_name"],
+                        THRESHOLD
+                    )
+                )
+
+                prediction_id = cur.fetchone()[0]
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail="Tahmin veritabanına kaydedilemedi."
+        ) from e
+
+    # 7. API yanıtı
     return {
-        "machine_failure": prediction,
-        "result": "Arıza riski" if prediction == 1 else "Normal",
+        "sensor_data_id": sensor_data_id,
+        "prediction_id": prediction_id,
+        "predicted_failure": int(prediction),
+        "result": "Arıza riski" if prediction else "Normal",
         "failure_score": round(failure_score, 4),
         "threshold": THRESHOLD
     }
