@@ -6,7 +6,7 @@ import joblib
 import pandas as pd
 
 from backend.database import get_connection
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
 
 # http://127.0.0.1:8000/docs
@@ -43,12 +43,30 @@ def home():
 class MachineInput(BaseModel):
     product_type: Literal["L", "M", "H"]
 
-    air_temperature: float = Field(gt=0)
-    process_temperature: float = Field(gt=0)
+    air_temperature: float = Field(
+        gt=0,
+        le=500
+    )
 
-    rotational_speed: float = Field(gt=0)
-    torque: float = Field(gt=0)
-    tool_wear: float = Field(ge=0)
+    process_temperature: float = Field(
+        gt=0,
+        le=500
+    )
+
+    rotational_speed: float = Field(
+        gt=0,
+        le=10000
+    )
+
+    torque: float = Field(
+        ge=0,
+        le=500
+    )
+
+    tool_wear: float = Field(
+        ge=0,
+        le=1000
+    )
 
 
 # 4. Sağlık kontrol endpoint'i
@@ -173,3 +191,60 @@ def predict_failure(data: MachineInput):
         "failure_score": round(failure_score, 4),
         "threshold": THRESHOLD
     }
+
+
+# 8. Tahmin geçmişini listeleme endpoint'i
+@app.get("/predictions")
+def get_predictions(
+    limit: int = Query(default=10, ge=1, le=100)
+):
+    conn = get_connection()
+
+    try:
+        with conn.cursor() as cur:
+
+            cur.execute(
+                """
+                SELECT
+                    ls.id AS sensor_data_id,
+                    lp.id AS prediction_id,
+                    ls.product_type,
+                    ls.air_temperature,
+                    ls.process_temperature,
+                    ls.rotational_speed,
+                    ls.torque,
+                    ls.tool_wear,
+                    lp.failure_probability,
+                    lp.predicted_failure,
+                    lp.model_name,
+                    lp.threshold,
+                    lp.created_at
+                FROM live_sensor_data AS ls
+                INNER JOIN live_predictions AS lp
+                    ON ls.id = lp.sensor_data_id
+                ORDER BY lp.created_at DESC
+                LIMIT %s;
+                """,
+                (limit,)
+            )
+
+            columns = [
+                description.name
+                for description in cur.description
+            ]
+
+            results = [
+                dict(zip(columns, row))
+                for row in cur.fetchall()
+            ]
+
+        return results
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail="Tahmin geçmişi alınamadı."
+        ) from e
+
+    finally:
+        conn.close()
